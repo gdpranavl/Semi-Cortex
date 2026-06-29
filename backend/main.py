@@ -18,9 +18,8 @@ import threading
 import time
 import uuid
 
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import StreamingResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 import agents
@@ -29,13 +28,6 @@ import blender_launcher
 from config import MAX_ITERATIONS_PER_STEP, ORCHESTRATOR_MODEL, EXECUTOR_MODEL
 
 app = FastAPI(title="BlenderMind")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 _queues: dict[str, queue.Queue] = {}
 _DONE = object()
@@ -52,6 +44,32 @@ for _area in bpy.context.screen.areas:
 
 class GenerateBody(BaseModel):
     prompt: str
+    api_key: str | None = None
+
+
+def _cors_headers(request: Request) -> dict[str, str]:
+    """Minimal CORS handling for browser preflight and SSE access."""
+    origin = request.headers.get("origin") or "*"
+    requested_headers = request.headers.get("access-control-request-headers", "Content-Type")
+    return {
+        "Access-Control-Allow-Origin": origin,
+        "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+        "Access-Control-Allow-Headers": requested_headers,
+        "Access-Control-Max-Age": "86400",
+        "Vary": "Origin",
+    }
+
+
+@app.middleware("http")
+async def _add_cors_headers(request: Request, call_next):
+    if request.method == "OPTIONS":
+        return Response(status_code=204, headers=_cors_headers(request))
+
+    response = await call_next(request)
+    if request.headers.get("origin"):
+        for key, value in _cors_headers(request).items():
+            response.headers[key] = value
+    return response
 
 
 def emit(sid: str, event: dict) -> None:
@@ -74,13 +92,21 @@ def log(sid: str, category: str, message: str, level: str = "info",
     })
 
 
+def _json_detail(payload: dict) -> str:
+    return json.dumps(payload, indent=2, sort_keys=True)
+
+
 # ---------------------------------------------------------------------------
 # Pipeline (worker thread)
 # ---------------------------------------------------------------------------
 
-def run_pipeline(sid: str, prompt: str) -> None:
+def run_pipeline(sid: str, prompt: str, api_key: str | None = None) -> None:
     t0 = time.time()
     try:
+        if api_key:
+            import cerebras_client as cc
+            cc.set_request_api_key(api_key)
+
         # --- ensure Blender ---
         log(sid, "system", "Checking Blender instance…")
         if not bl.is_up():
@@ -97,13 +123,21 @@ def run_pipeline(sid: str, prompt: str) -> None:
 
         # --- orchestrator ---
         log(sid, "orchestrator", f"POST /chat/completions · {ORCHESTRATOR_MODEL} · planning scene", "info",
-            detail=f"prompt:\n{prompt}")
+            detail=_json_detail({
+                "prompt": prompt,
+                "model": ORCHESTRATOR_MODEL,
+                "api_key_source": "browser" if api_key else "env",
+            }))
         tp = time.time()
         plan = agents.plan(prompt)
         dt = (time.time() - tp) * 1000
         steps = plan["steps"]
         log(sid, "orchestrator", f"Plan ready · {len(steps)} steps", "success",
-            detail=plan.get("raw", ""), duration_ms=dt)
+            detail=_json_detail({
+                "scene_summary": plan["scene_summary"],
+                "step_count": len(steps),
+                "raw": plan.get("raw", ""),
+            }), duration_ms=dt)
         emit(sid, {"type": "plan", "scene_summary": plan["scene_summary"], "steps": steps})
 
         prior_code: list[str] = []
@@ -112,14 +146,19 @@ def run_pipeline(sid: str, prompt: str) -> None:
             emit(sid, {"type": "step_start", "step_id": step["id"], "title": step["title"],
                        "index": idx, "total": len(steps)})
             log(sid, "system", f"Step {idx + 1}/{len(steps)} — {step['title']}", "info",
-                detail=step.get("intent", ""))
+                detail=_json_detail(step))
 
             traceback = None
             success = False
             for attempt in range(1, MAX_ITERATIONS_PER_STEP + 1):
                 # ---- executor (streamed) ----
                 label = f"POST /chat/completions · {EXECUTOR_MODEL} · {step['id']} attempt {attempt}"
-                log(sid, "executor", label, "info")
+                log(sid, "executor", label, "info",
+                    detail=_json_detail({
+                        "step_id": step["id"],
+                        "attempt": attempt,
+                        "prior_steps": len(prior_code),
+                    }))
                 tc = time.time()
                 chunks: list[str] = []
                 for delta in agents.stream_step_code(step, prior_code, traceback):
@@ -166,7 +205,8 @@ def run_pipeline(sid: str, prompt: str) -> None:
             emit(sid, {"type": "step_done", "step_id": step["id"], "success": success})
 
         elapsed = round(time.time() - t0, 1)
-        log(sid, "system", f"Scene complete in {elapsed}s", "success")
+        log(sid, "system", f"Scene complete in {elapsed}s", "success",
+            detail=_json_detail({"elapsed_seconds": elapsed, "steps": len(steps)}))
         emit(sid, {"type": "scene_complete", "elapsed": elapsed, "steps": len(steps)})
 
     except Exception as e:
@@ -174,6 +214,8 @@ def run_pipeline(sid: str, prompt: str) -> None:
         log(sid, "system", f"{type(e).__name__}: {e}", "error", detail=tb.format_exc())
         emit(sid, {"type": "error", "message": f"{type(e).__name__}: {e}"})
     finally:
+        import cerebras_client as cc
+        cc.clear_request_api_key()
         q = _queues.get(sid)
         if q is not None:
             q.put(_DONE)
@@ -193,6 +235,11 @@ def health():
     }
 
 
+@app.options("/{path:path}")
+def options_preflight(path: str, request: Request):
+    return Response(status_code=204, headers=_cors_headers(request))
+
+
 @app.post("/launch")
 def launch():
     ok = blender_launcher.ensure_running()
@@ -203,7 +250,11 @@ def launch():
 def generate(body: GenerateBody):
     sid = uuid.uuid4().hex[:8]
     _queues[sid] = queue.Queue()
-    threading.Thread(target=run_pipeline, args=(sid, body.prompt), daemon=True).start()
+    log(sid, "frontend", "POST /generate received", "info", detail=_json_detail({
+        "prompt": body.prompt,
+        "api_key_provided": bool(body.api_key),
+    }))
+    threading.Thread(target=run_pipeline, args=(sid, body.prompt, body.api_key), daemon=True).start()
     return JSONResponse({"session_id": sid})
 
 
@@ -212,6 +263,8 @@ async def stream(sid: str):
     q = _queues.get(sid)
     if q is None:
         return JSONResponse({"error": "unknown session"}, status_code=404)
+
+    log(sid, "frontend", "SSE stream connected", "success", detail=_json_detail({"session_id": sid}))
 
     async def gen():
         loop = asyncio.get_event_loop()
