@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "blendermind-ui",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["run", "dev"],
+      "cwd": "D:\\Groups\\Inchara\\Hackathons\\Cerebras\\frontend",
+      "port": 3000
+    }
+  ]
+}

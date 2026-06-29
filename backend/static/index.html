@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BlenderMind</title>
+<style>
+  :root { --bg:#0a0b0f; --panel:#13151c; --border:#23262f; --txt:#e6e8ee; --muted:#7e8597; --cyan:#19e6ff; --green:#3ddc84; --red:#ff5b5b; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:'Segoe UI',system-ui,sans-serif; background:var(--bg); color:var(--txt); height:100vh; display:flex; flex-direction:column; }
+  header { display:flex; align-items:center; gap:16px; padding:12px 20px; border-bottom:1px solid var(--border); }
+  header h1 { font-size:18px; margin:0; font-weight:600; letter-spacing:.5px; }
+  header h1 span { color:var(--cyan); }
+  .health { display:flex; gap:14px; font-size:12px; color:var(--muted); margin-left:auto; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--red); margin-right:5px; vertical-align:middle; }
+  .dot.ok { background:var(--green); }
+  .stat { font-size:13px; color:var(--muted); }
+  .stat b { color:var(--cyan); font-variant-numeric:tabular-nums; }
+
+  main { flex:1; display:grid; grid-template-columns:1.4fr 1fr; gap:1px; background:var(--border); overflow:hidden; }
+  .view, .side { background:var(--bg); overflow:hidden; display:flex; flex-direction:column; }
+  .view { align-items:center; justify-content:center; position:relative; }
+  .view img { max-width:100%; max-height:100%; object-fit:contain; }
+  .view .placeholder { color:var(--muted); font-size:14px; }
+
+  .side { padding:0; }
+  .steps { padding:14px 16px; border-bottom:1px solid var(--border); max-height:38%; overflow:auto; }
+  .steps h3, .code h3 { font-size:11px; text-transform:uppercase; letter-spacing:1px; color:var(--muted); margin:0 0 10px; }
+  .step { display:flex; align-items:center; gap:10px; padding:5px 0; font-size:13px; }
+  .step .ic { width:16px; text-align:center; color:var(--muted); }
+  .step.active .ic { color:var(--cyan); }
+  .step.done .ic { color:var(--green); }
+  .step.fail .ic { color:var(--red); }
+  .step.active { color:var(--txt); }
+  .step:not(.active):not(.done):not(.fail) { color:var(--muted); }
+
+  .code { flex:1; padding:14px 16px; overflow:hidden; display:flex; flex-direction:column; }
+  pre { flex:1; margin:0; overflow:auto; background:#0d0e13; border:1px solid var(--border); border-radius:6px; padding:12px; font-family:'Cascadia Code',Consolas,monospace; font-size:12px; line-height:1.5; color:#cdd3e0; white-space:pre-wrap; }
+
+  footer { display:flex; gap:10px; padding:14px 20px; border-top:1px solid var(--border); }
+  input { flex:1; background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:12px 14px; color:var(--txt); font-size:14px; outline:none; }
+  input:focus { border-color:var(--cyan); }
+  button { background:var(--cyan); color:#001016; border:none; border-radius:8px; padding:0 22px; font-size:14px; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+</style>
+</head>
+<body>
+  <header>
+    <h1>Blender<span>Mind</span></h1>
+    <div class="stat" id="summary"></div>
+    <div class="health">
+      <span><span class="dot" id="dot-bl"></span>Blender</span>
+      <span><span class="dot" id="dot-key"></span>Cerebras</span>
+      <span class="stat">⚡ <b id="elapsed">0.0</b>s</span>
+    </div>
+  </header>
+
+  <main>
+    <div class="view">
+      <div class="placeholder" id="ph">The scene will build here, live.</div>
+      <img id="shot" style="display:none">
+    </div>
+    <div class="side">
+      <div class="steps">
+        <h3>Agent steps</h3>
+        <div id="steplist"><div class="step"><span class="ic">○</span>Waiting for a prompt…</div></div>
+      </div>
+      <div class="code">
+        <h3>Gemma · live bpy code</h3>
+        <pre id="codepane"></pre>
+      </div>
+    </div>
+  </main>
+
+  <footer>
+    <input id="prompt" placeholder="e.g. a glowing cyan blob that pulses and rotates, dark background"
+           value="an abstract looping motion graphic: a glowing displaced sphere with a violet-to-cyan gradient, slowly rotating, dark background">
+    <button id="go">Generate</button>
+  </footer>
+
+<script>
+const $ = id => document.getElementById(id);
+let elapsedTimer = null, t0 = 0;
+
+async function health() {
+  try {
+    const h = await (await fetch('/health')).json();
+    $('dot-bl').classList.toggle('ok', h.blender_up);
+    $('dot-key').classList.toggle('ok', h.cerebras_key);
+  } catch(e){}
+}
+health(); setInterval(health, 4000);
+
+function renderSteps(steps) {
+  $('steplist').innerHTML = steps.map(s =>
+    `<div class="step" data-id="${s.id}"><span class="ic">○</span>${s.title}</div>`).join('');
+}
+function setStep(id, cls, ic) {
+  const el = document.querySelector(`.step[data-id="${id}"]`);
+  if (!el) return;
+  el.className = 'step ' + cls;
+  el.querySelector('.ic').textContent = ic;
+}
+
+$('go').onclick = async () => {
+  const prompt = $('prompt').value.trim();
+  if (!prompt) return;
+  $('go').disabled = true;
+  $('codepane').textContent = '';
+  $('summary').textContent = '';
+  $('steplist').innerHTML = '<div class="step active"><span class="ic">◐</span>Planning…</div>';
+
+  t0 = performance.now();
+  clearInterval(elapsedTimer);
+  elapsedTimer = setInterval(() => $('elapsed').textContent = ((performance.now()-t0)/1000).toFixed(1), 100);
+
+  const res = await fetch('/generate', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({prompt})
+  });
+  const { session_id } = await res.json();
+
+  const es = new EventSource('/stream/' + session_id);
+  let activeId = null;
+
+  es.addEventListener('done', () => { es.close(); $('go').disabled = false; clearInterval(elapsedTimer); });
+
+  es.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    switch (m.type) {
+      case 'plan':
+        $('summary').textContent = m.scene_summary;
+        renderSteps(m.steps);
+        break;
+      case 'step_start':
+        activeId = m.step_id;
+        setStep(m.step_id, 'active', '◐');
+        $('codepane').textContent = '';
+        break;
+      case 'code_chunk':
+        $('codepane').textContent += m.delta;
+        $('codepane').scrollTop = $('codepane').scrollHeight;
+        break;
+      case 'render':
+        $('ph').style.display = 'none';
+        $('shot').style.display = 'block';
+        $('shot').src = 'data:image/png;base64,' + m.image_b64;
+        break;
+      case 'step_done':
+        setStep(m.step_id, m.success ? 'done' : 'fail', m.success ? '✓' : '✕');
+        break;
+      case 'scene_complete':
+        $('summary').textContent += `  ·  built in ${m.elapsed}s`;
+        break;
+      case 'error':
+        alert('Error: ' + m.message);
+        $('go').disabled = false;
+        break;
+    }
+  };
+};
+</script>
+</body>
+</html>
